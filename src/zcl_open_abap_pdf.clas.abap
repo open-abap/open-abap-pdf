@@ -151,6 +151,12 @@ CLASS zcl_open_abap_pdf DEFINITION PUBLIC.
     DATA mv_draw_color TYPE string.
     DATA mv_fill_color TYPE string.
     DATA mv_line_width TYPE f.
+    " graphics state already written to the content stream of the current
+    " page - every page starts with the PDF defaults again
+    DATA mv_page_font TYPE string.
+    DATA mv_page_nonstroke TYPE string.
+    DATA mv_page_stroke TYPE string.
+    DATA mv_page_line_width TYPE f.
 
     METHODS add_object
       IMPORTING iv_content   TYPE string
@@ -177,6 +183,20 @@ CLASS zcl_open_abap_pdf DEFINITION PUBLIC.
 
     METHODS append_to_page
       IMPORTING iv_content TYPE string.
+
+    METHODS apply_text_state.
+
+    METHODS apply_fill_state.
+
+    METHODS apply_stroke_state.
+
+    METHODS byte_length
+      IMPORTING iv_string     TYPE string
+      RETURNING VALUE(rv_len) TYPE i.
+
+    METHODS winansi_code
+      IMPORTING iv_codepoint   TYPE i
+      RETURNING VALUE(rv_code) TYPE i.
 ENDCLASS.
 
 CLASS zcl_open_abap_pdf IMPLEMENTATION.
@@ -201,6 +221,12 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
       content = '' ).
     APPEND ls_page TO mt_pages.
 
+    " a new content stream starts with the PDF defaults
+    mv_page_font = ''.
+    mv_page_nonstroke = '0 0 0 rg'.
+    mv_page_stroke = '0 0 0 RG'.
+    mv_page_line_width = 1.
+
     ro_pdf = me.
   ENDMETHOD.
 
@@ -209,9 +235,6 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     mv_current_font = iv_name.
     mv_current_font_size = iv_size.
     mv_current_font_id = get_font_id( iv_name ).
-
-    DATA(lv_content) = |/F{ mv_current_font_id } { format_number( iv_size ) } Tf|.
-    append_to_page( lv_content ).
 
     ro_pdf = me.
   ENDMETHOD.
@@ -222,7 +245,6 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     DATA(lv_b) = CONV f( iv_b / 255 ).
 
     mv_text_color = |{ format_number( lv_r ) } { format_number( lv_g ) } { format_number( lv_b ) } rg|.
-    append_to_page( mv_text_color ).
 
     ro_pdf = me.
   ENDMETHOD.
@@ -233,7 +255,6 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     DATA(lv_b) = CONV f( iv_b / 255 ).
 
     mv_draw_color = |{ format_number( lv_r ) } { format_number( lv_g ) } { format_number( lv_b ) } RG|.
-    append_to_page( mv_draw_color ).
 
     ro_pdf = me.
   ENDMETHOD.
@@ -250,13 +271,13 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
 
   METHOD set_line_width.
     mv_line_width = iv_width.
-    append_to_page( |{ format_number( iv_width ) } w| ).
     ro_pdf = me.
   ENDMETHOD.
 
   METHOD text.
     DATA(lv_y) = transform_y( iv_y ).
     DATA(lv_escaped) = escape_string( iv_text ).
+    apply_text_state( ).
     DATA(lv_content) = |BT { format_number( iv_x ) } { format_number( lv_y ) } Td ({ lv_escaped }) Tj ET|.
     append_to_page( lv_content ).
 
@@ -266,6 +287,7 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
   METHOD line.
     DATA(lv_y1) = transform_y( iv_y1 ).
     DATA(lv_y2) = transform_y( iv_y2 ).
+    apply_stroke_state( ).
     DATA(lv_content) = |{ format_number( iv_x1 ) } { format_number( lv_y1 ) } m { format_number( iv_x2 ) } { format_number( lv_y2 ) } l S|.
     append_to_page( lv_content ).
 
@@ -280,10 +302,14 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     CASE iv_style.
       WHEN 'F'.
         lv_op = 'f'.
+        apply_fill_state( ).
       WHEN 'DF' OR 'FD'.
         lv_op = 'B'.
+        apply_fill_state( ).
+        apply_stroke_state( ).
       WHEN OTHERS.
         lv_op = 'S'.
+        apply_stroke_state( ).
     ENDCASE.
 
     lv_content = |{ format_number( iv_x ) } { format_number( lv_y ) } { format_number( iv_width ) } { format_number( iv_height ) } re { lv_op }|.
@@ -293,18 +319,27 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD circle.
-    DATA(lv_y) = transform_y( iv_y ).
-    DATA(lv_k) = iv_radius * '0.5523'.  " Bezier curve approximation
+    " Bezier curve approximation - typed, a character literal in the
+    " expression does not make it a float everywhere
+    CONSTANTS lc_kappa TYPE f VALUE '0.5523'.
+    DATA lv_k TYPE f.
     DATA lv_op TYPE string.
     DATA lv_content TYPE string.
+
+    DATA(lv_y) = transform_y( iv_y ).
+    lv_k = iv_radius * lc_kappa.
 
     CASE iv_style.
       WHEN 'F'.
         lv_op = 'f'.
+        apply_fill_state( ).
       WHEN 'DF' OR 'FD'.
         lv_op = 'B'.
+        apply_fill_state( ).
+        apply_stroke_state( ).
       WHEN OTHERS.
         lv_op = 'S'.
+        apply_stroke_state( ).
     ENDCASE.
 
     " Draw circle using 4 Bezier curves
@@ -340,6 +375,8 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     DATA lv_page_tabix TYPE i.
     DATA lv_obj_id TYPE i.
     DATA lv_marker TYPE string.
+    DATA lv_object TYPE string.
+    DATA lv_byte_offset TYPE i.
 
     " Reset objects for fresh render
     CLEAR mt_objects.
@@ -347,24 +384,17 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
 
     " Add fonts first
     LOOP AT mt_fonts INTO ls_font.
-      ls_font-obj_id = add_object( |<< /Type /Font /Subtype /Type1 /BaseFont /{ ls_font-name } >>| ).
+      ls_font-obj_id = add_object( |<< /Type /Font /Subtype /Type1 /BaseFont /{ ls_font-name } /Encoding /WinAnsiEncoding >>| ).
       MODIFY mt_fonts FROM ls_font INDEX sy-tabix.
     ENDLOOP.
 
     " Add page content streams and page objects
     LOOP AT mt_pages INTO ls_page.
       lv_page_tabix = sy-tabix.
-      " Prepare content stream with font setup
-      lv_stream = ''.
-      IF mv_current_font IS NOT INITIAL.
-        LOOP AT mt_fonts INTO ls_font WHERE name = mv_current_font.
-          lv_stream = |/F{ ls_font-id } { format_number( mv_current_font_size ) } Tf |.
-          EXIT.
-        ENDLOOP.
-      ENDIF.
-      lv_stream = lv_stream && ls_page-content.
+      lv_stream = ls_page-content.
 
-      lv_content_length = strlen( lv_stream ).
+      " /Length counts bytes, not characters
+      lv_content_length = byte_length( lv_stream ).
       ls_page-content_id = add_object( |<< /Length { lv_content_length } >>\nstream\n{ lv_stream }\nendstream| ).
       MODIFY mt_pages FROM ls_page INDEX lv_page_tabix.
     ENDLOOP.
@@ -398,14 +428,19 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
     lv_marker = cl_abap_codepage=>convert_from( CONV xstring( 'C2B5C2B6' ) ).
     lv_pdf = |%PDF-1.4\n%| && lv_marker && |\n|.
 
-    " Write objects and track offsets
+    " Write objects and track offsets - in bytes of the UTF-8 file that
+    " render_binary( ) returns, the binary marker alone is 4 bytes for 2
+    " characters
+    lv_byte_offset = byte_length( lv_pdf ).
     LOOP AT mt_objects INTO ls_object.
-      APPEND strlen( lv_pdf ) TO lt_offsets.
-      lv_pdf = lv_pdf && |{ ls_object-id } 0 obj\n{ ls_object-content }\nendobj\n|.
+      APPEND lv_byte_offset TO lt_offsets.
+      lv_object = |{ ls_object-id } 0 obj\n{ ls_object-content }\nendobj\n|.
+      lv_byte_offset = lv_byte_offset + byte_length( lv_object ).
+      lv_pdf = lv_pdf && lv_object.
     ENDLOOP.
 
     " Cross-reference table
-    lv_startxref = strlen( lv_pdf ).
+    lv_startxref = lv_byte_offset.
     lv_obj_count = lines( mt_objects ) + 1.
     lv_xref = |xref\n0 { lv_obj_count }\n0000000000 65535 f \n|.
 
@@ -465,23 +500,150 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD escape_string.
-    DATA lv_char TYPE string.
-    DATA lv_i TYPE i.
+    " The standard fonts are written with WinAnsiEncoding: ASCII stays
+    " readable, every other character becomes an octal escape of its
+    " WinAnsi code, a character WinAnsi does not have becomes a ?
+    DATA lv_utf8 TYPE xstring.
+    DATA lv_hex TYPE x LENGTH 1.
+    DATA lv_byte TYPE i.
+    DATA lv_pos TYPE i.
     DATA lv_len TYPE i.
+    DATA lv_idx TYPE i.
+    DATA lv_seq TYPE i.
+    DATA lv_cp TYPE i.
+    DATA lv_code TYPE i.
+    DATA lv_k TYPE i.
+    DATA lv_next TYPE i.
+    DATA lv_char TYPE string.
 
     rv_escaped = ''.
-    lv_len = strlen( iv_text ).
-    lv_i = 0.
-    WHILE lv_i < lv_len.
-      lv_char = iv_text+lv_i(1).
-      CASE lv_char.
-        WHEN '(' OR ')' OR '\'.
-          rv_escaped = rv_escaped && '\' && lv_char.
-        WHEN OTHERS.
-          rv_escaped = rv_escaped && lv_char.
-      ENDCASE.
-      lv_i = lv_i + 1.
+    IF iv_text IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    lv_utf8 = cl_abap_codepage=>convert_to( iv_text ).
+    lv_len = xstrlen( lv_utf8 ).
+    lv_pos = 0.
+    lv_idx = 0.
+    WHILE lv_pos < lv_len.
+      lv_hex = lv_utf8+lv_pos(1).
+      lv_byte = lv_hex.
+
+      " decode one UTF-8 sequence
+      IF lv_byte < 128.
+        lv_seq = 1.
+        lv_cp = lv_byte.
+      ELSEIF lv_byte >= 240.
+        lv_seq = 4.
+        lv_cp = -1.
+      ELSEIF lv_byte >= 224.
+        lv_seq = 3.
+        lv_cp = lv_byte MOD 16.
+      ELSE.
+        lv_seq = 2.
+        lv_cp = lv_byte MOD 32.
+      ENDIF.
+      IF lv_cp >= 0.
+        lv_k = 1.
+        WHILE lv_k < lv_seq AND lv_pos + lv_k < lv_len.
+          lv_next = lv_pos + lv_k.
+          lv_hex = lv_utf8+lv_next(1).
+          lv_byte = lv_hex.
+          lv_cp = lv_cp * 64 + lv_byte MOD 64.
+          lv_k = lv_k + 1.
+        ENDWHILE.
+      ENDIF.
+
+      IF lv_cp >= 32 AND lv_cp < 127.
+        lv_char = iv_text+lv_idx(1).
+        CASE lv_char.
+          WHEN '(' OR ')' OR '\'.
+            rv_escaped = rv_escaped && '\' && lv_char.
+          WHEN OTHERS.
+            rv_escaped = rv_escaped && lv_char.
+        ENDCASE.
+      ELSE.
+        lv_code = winansi_code( lv_cp ).
+        rv_escaped = rv_escaped && |\\{ lv_code DIV 64 }{ ( lv_code DIV 8 ) MOD 8 }{ lv_code MOD 8 }|.
+      ENDIF.
+
+      lv_pos = lv_pos + lv_seq.
+      " a 4 byte sequence is a surrogate pair, two characters of the string
+      IF lv_seq = 4.
+        lv_idx = lv_idx + 2.
+      ELSE.
+        lv_idx = lv_idx + 1.
+      ENDIF.
     ENDWHILE.
+  ENDMETHOD.
+
+  METHOD winansi_code.
+    " WinAnsiEncoding (PDF 32000 Annex D): Latin-1 plus the characters
+    " Windows-1252 has in 128..159
+    IF iv_codepoint >= 160 AND iv_codepoint <= 255.
+      rv_code = iv_codepoint.
+      RETURN.
+    ENDIF.
+    CASE iv_codepoint.
+      WHEN 9 OR 10 OR 13.
+        rv_code = 32.
+      WHEN 8364.
+        rv_code = 128.
+      WHEN 8218.
+        rv_code = 130.
+      WHEN 402.
+        rv_code = 131.
+      WHEN 8222.
+        rv_code = 132.
+      WHEN 8230.
+        rv_code = 133.
+      WHEN 8224.
+        rv_code = 134.
+      WHEN 8225.
+        rv_code = 135.
+      WHEN 710.
+        rv_code = 136.
+      WHEN 8240.
+        rv_code = 137.
+      WHEN 352.
+        rv_code = 138.
+      WHEN 8249.
+        rv_code = 139.
+      WHEN 338.
+        rv_code = 140.
+      WHEN 381.
+        rv_code = 142.
+      WHEN 8216.
+        rv_code = 145.
+      WHEN 8217.
+        rv_code = 146.
+      WHEN 8220.
+        rv_code = 147.
+      WHEN 8221.
+        rv_code = 148.
+      WHEN 8226.
+        rv_code = 149.
+      WHEN 8211.
+        rv_code = 150.
+      WHEN 8212.
+        rv_code = 151.
+      WHEN 732.
+        rv_code = 152.
+      WHEN 8482.
+        rv_code = 153.
+      WHEN 353.
+        rv_code = 154.
+      WHEN 8250.
+        rv_code = 155.
+      WHEN 339.
+        rv_code = 156.
+      WHEN 382.
+        rv_code = 158.
+      WHEN 376.
+        rv_code = 159.
+      WHEN OTHERS.
+        rv_code = 63. " ?
+    ENDCASE.
   ENDMETHOD.
 
   METHOD get_font_id.
@@ -582,6 +744,50 @@ CLASS zcl_open_abap_pdf IMPLEMENTATION.
       ENDIF.
       <ls_page>-content = <ls_page>-content && iv_content.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD apply_text_state.
+    DATA lv_tf TYPE string.
+
+    " text without set_font( ) is written in the default font
+    IF mv_current_font_id = 0.
+      ensure_font( mv_current_font ).
+      mv_current_font_id = get_font_id( mv_current_font ).
+    ENDIF.
+
+    lv_tf = |/F{ mv_current_font_id } { format_number( mv_current_font_size ) } Tf|.
+    IF lv_tf <> mv_page_font.
+      append_to_page( lv_tf ).
+      mv_page_font = lv_tf.
+    ENDIF.
+
+    " text and fills share the non-stroking colour
+    IF mv_text_color <> mv_page_nonstroke.
+      append_to_page( mv_text_color ).
+      mv_page_nonstroke = mv_text_color.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD apply_fill_state.
+    IF mv_fill_color <> mv_page_nonstroke.
+      append_to_page( mv_fill_color ).
+      mv_page_nonstroke = mv_fill_color.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD apply_stroke_state.
+    IF mv_draw_color <> mv_page_stroke.
+      append_to_page( mv_draw_color ).
+      mv_page_stroke = mv_draw_color.
+    ENDIF.
+    IF mv_line_width <> mv_page_line_width.
+      append_to_page( |{ format_number( mv_line_width ) } w| ).
+      mv_page_line_width = mv_line_width.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD byte_length.
+    rv_len = xstrlen( cl_abap_codepage=>convert_to( iv_string ) ).
   ENDMETHOD.
 
 ENDCLASS.

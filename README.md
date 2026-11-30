@@ -147,3 +147,5 @@ lo_pdf->add_page(
 - Helvetica (default)
 - Times-Roman
 - Courier
+
+The standard fonts are not embedded and are written with `WinAnsiEncoding`: ASCII, Latin-1 (umlauts, accents) and the extra Windows-1252 characters such as `€`, `–` and curly quotes. Any other character is written as `?`.
