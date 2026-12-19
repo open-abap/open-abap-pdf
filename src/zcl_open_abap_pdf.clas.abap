@@ -1,5 +1,6 @@
 CLASS zcl_open_abap_pdf DEFINITION PUBLIC.
   PUBLIC SECTION.
+
     TYPES:
       BEGIN OF ty_font,
         name   TYPE string,
